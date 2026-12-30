@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GraphAr C++ 边读取时序图（中阶 / 高阶）</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; margin: 24px auto; max-width: 1600px; padding: 0 20px; color: #1f2937; }
+    h1 { font-size: 22px; margin-bottom: 4px; }
+    h2 { font-size: 17px; margin: 24px 0 8px; }
+    h3 { font-size: 15px; margin: 18px 0 6px; color: #374151; }
+    .subtitle { color: #6b7280; font-size: 13px; margin-bottom: 14px; }
+    .chart { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; overflow-x: auto; background: #fff; }
+    code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 12px; }
+    .compare { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.6; }
+    .compare th, .compare td { border: 1px solid #e2e8f0; padding: 8px 10px; vertical-align: top; text-align: left; }
+    .compare th { background: #f0fdfa; color: #0f766e; font-weight: 600; }
+    .compare td:first-child { background: #f8fafc; color: #334155; font-weight: 600; width: 13%; }
+  </style>
+</head>
+<body>
+  <h1>GraphAr C++ 边读取时序图</h1>
+  <div class="subtitle">先看分层架构，再以 <code>ldbc_sample/csv</code> 的 <code>seek_src(100)</code> 为例按金字塔从粗到细展开中阶调用；最后按同样的金字塔结构展开 <code>EdgesCollection</code> / <code>EdgeIter</code> 的高阶调用</div>
+
+  <h2>一、架构总览：中阶边读取的分层职责</h2>
+  <p class="subtitle">用通俗的模块与箭头说明「谁在读什么」，并在应用、Arrow / Chunk-Info / Util / FS 各层以小字标出对应的类与核心接口；仅聚焦中阶主线，完整分层全貌见 <code>edge-read-flow.html</code>。</p>
+  <div class="chart">
+    <pre class="mermaid">
+flowchart TB
+  subgraph ARCH["GraphAr 中阶边读取架构"]
+  direction TB
+  subgraph CLIENT["Client（应用端）"]
+    direction LR
+    APP1["读数据的应用（App）<br/>示例 / 测试 / 高层迭代<br/><span style='font-size:11px;color:#cbd5e1'>GraphInfo::Load · EdgesCollection::Make<br/>find_src · EdgeIter · seek_src · GetChunk</span>"]
+    APP2["只找路径的应用（App）<br/>底层 / 元信息查询<br/><span style='font-size:11px;color:#e0e7ff'>GraphInfo::Load · AdjListChunkInfoReader::Make<br/>seek_src · GetChunk → 路径</span>"]
+    APP1 ~~~ APP2
+  end
+
+  subgraph MIDDLE[" "]
+    direction LR
+    subgraph ARROW["Arrow 读取层"]
+      direction LR
+      R1["AdjList 读取器<br/>定位顶点与边<br/><span style='font-size:11px;color:#64748b'>AdjListArrowChunkReader<br/>Make · seek_src · GetChunk</span>"]
+      R2["Offset 读取器<br/>查询起止位置<br/><span style='font-size:11px;color:#64748b'>AdjListOffsetArrowChunkReader<br/>GetDegree · GetChunk</span>"]
+      R3["Property 读取器<br/>读取边的属性<br/><span style='font-size:11px;color:#64748b'>AdjListPropertyArrowChunkReader<br/>Filter · GetChunk</span>"]
+      R1 ~~~ R2 ~~~ R3
+    end
+
+    subgraph INFO["Chunk-Info 层（平行层 · 只返回路径）"]
+      direction TB
+      CIBOX["路径读取器<br/>拼出文件路径，不读 chunk 内容<br/><span style='font-size:11px;color:#6366f1'>AdjListChunkInfoReader · AdjListOffsetChunkInfoReader<br/>AdjListPropertyChunkInfoReader · GetChunk → 路径</span>"]
+    end
+  end
+
+  subgraph UTIL["Util 层（位置解析）"]
+    direction TB
+    CORE["共享的位置解析 · 状态提交 · 缓存<br/><span style='font-size:11px;color:#99f6e4'>EdgeChunkPosition · ResolveVertexSeek<br/>ResolveNextEdgeChunkPosition · CommitEdgeChunkPosition</span>"]
+  end
+
+  subgraph FS["文件系统层（FS）"]
+    direction TB
+    FSBAR["统一读写：本地磁盘 / 对象存储<br/>单值元数据 与 Arrow 表<br/><span style='font-size:11px;color:#cffafe'>FileSystem · LocalFileSystem · S3FileSystem<br/>FileSystemFromUriOrPath · ReadFileToValue · ReadFileToTable</span>"]
+  end
+
+  subgraph BOTTOM[" "]
+    direction LR
+    subgraph DATA["数据文件（真正存内容）"]
+      direction LR
+      D1["CSV"]
+      D2["Parquet"]
+      D3["ORC"]
+      D4["JSON"]
+      D1 ~~~ D2 ~~~ D3 ~~~ D4
+    end
+
+    subgraph META["元数据（先查目录，知道去哪读）"]
+      direction LR
+      M1["GraphInfo<br/>图结构配置"]
+      M2["VertexCount<br/>顶点总数"]
+      M3["EdgeCount<br/>块内边数"]
+      M4["Offset/Chunk<br/>顶点出边偏移"]
+      M1 ~~~ M2 ~~~ M3 ~~~ M4
+    end
+  end
+
+  CLIENT <-->|"调用"| ARROW
+  CLIENT <-->|"调用"| INFO
+  ARROW <-->|"位置解析"| UTIL
+  INFO -.->|"共用位置解析"| UTIL
+  UTIL <-->|"读写请求"| FS
+  FS <-->|"读取邻接表 / 属性 chunk"| DATA
+  FS <-->|"读取元数据与偏移"| META
+  end
+
+  classDef app fill:#334155,stroke:#334155,color:#fff;
+  classDef appPath fill:#4f46e5,stroke:#4f46e5,color:#fff;
+  classDef reader fill:#f0fdfa,stroke:#0d9488,stroke-width:2px,color:#115e59;
+  classDef core fill:#0f766e,stroke:#0f766e,color:#fff;
+  classDef fsbar fill:#0e7490,stroke:#0e7490,color:#fff;
+  classDef pill fill:#0e7490,stroke:#0e7490,color:#fff;
+  classDef metaGraph fill:#4338ca,stroke:#4338ca,color:#fff;
+  classDef metaVertex fill:#4f46e5,stroke:#4f46e5,color:#fff;
+  classDef metaEdge fill:#6366f1,stroke:#6366f1,color:#fff;
+  classDef metaOffset fill:#0d9488,stroke:#0d9488,color:#fff;
+  classDef info fill:#eef2ff,stroke:#6366f1,stroke-width:2px,color:#3730a3;
+  class APP1 app;
+  class APP2 appPath;
+  class R1,R2,R3 reader;
+  class CORE core;
+  class FSBAR fsbar;
+  class CIBOX info;
+  class D1,D2,D3,D4 pill;
+  class M1 metaGraph;
+  class M2 metaVertex;
+  class M3 metaEdge;
+  class M4 metaOffset;
+  style ARCH fill:#fff,stroke:#334155,stroke-width:2px,color:#0f172a
+  style CLIENT fill:#f8fafc,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style ARROW fill:#f5fbfa,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style INFO fill:#f7f8ff,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style MIDDLE fill:transparent,stroke:none,color:transparent
+  style UTIL fill:#f0fdfa,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style FS fill:#ecfeff,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style META fill:#f8fafc,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style DATA fill:#f8fafc,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style BOTTOM fill:transparent,stroke:none,color:transparent
+  linkStyle default stroke:#94a3b8,stroke-width:1.5px,color:#475569
+    </pre>
+  </div>
+  <p class="subtitle">GraphAr 中阶边读取架构图 · 以 <code>ldbc_sample</code> 为例：所有模块统一放在一个矩形内，自上而下为应用、Arrow 读取层与 Chunk-Info 层（平行层，只拼路径不读数据）、Util 层、文件系统层、元数据与数据文件；两层共用 Util 的位置解析，先读元数据确定顶点与边的位置，再读取数据文件里的边。元数据按靛蓝→青绿的同一冷色系区分：<code>GraphInfo</code>、<code>VertexCount</code>、<code>EdgeCount</code>、<code>Offset/Chunk</code>。</p>
+
+  <h2>二、中阶调用：ldbc_sample / person_knows_person / seek_src(100)（金字塔展开）</h2>
+  <p class="subtitle">
+    实例配置：<code>prefix = ${GAR_TEST_DATA}/ldbc_sample/csv/</code>，<code>BASE = prefix + edge/person_knows_person/ordered_by_source/</code>，
+    CSV，<code>src_chunk_size = 100</code>，<code>chunk_size = 1024</code>；下文简写路径均相对 <code>BASE</code>。
+    调用来自 <code>cpp/examples/mid_level_reader_example.cc:237</code> 的 <code>reader-&gt;seek_src(100)</code>；第 5/6 张图另给出 offset 与 property reader 的对应流程。
+  </p>
+
+  <h3>1. 粗粒度：Make → seek_src → GetChunk 三阶段总览</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant R as AdjListArrowChunkReader
+  participant U as util (reader_util)
+  participant FS as FileSystem / 文件
+
+  Note over App,FS: 先看清 AdjListArrowChunkReader 三阶段的职责与读取内容，细节见下方 2/3/4<br/>平行的 AdjListOffsetArrowChunkReader / AdjListPropertyArrowChunkReader 时序见 5/6
+
+  Note over App,FS: 阶段 ① Make：读 vertex_count，确定 vertex_chunk_num_
+  App->>R: Make(graph_info, "person", "knows", "person", ordered_by_source)
+  R->>U: GetVertexChunkNum(prefix, edge_info, ordered_by_source)
+  U->>FS: ReadFileToValue(vertex_count)
+  FS-->>U: 903 → vertex_chunk_num_=10，chunk_num_=-1 懒加载
+  R-->>App: reader，初始 state=(vchunk=0, chunk=0, seek_offset=0)
+
+  Note over App,FS: 阶段 ② seek_src(100)：读 edge_count1 与 offset/chunk1，定位起始边偏移
+  App->>R: seek_src(100)
+  R->>U: ResolveVertexSeek(id=100, seek_src=true)
+  U->>FS: ReadFileToValue(edge_count1) 与 ReadFileToTable(offset/chunk1)
+  FS-->>U: 644 → chunk_num=1；offset 相邻两行 (0, 2) → begin=0
+  U-->>R: EdgeChunkPosition{vchunk=1, chunk=0, chunk_num=1, edge_offset=0}
+  R-->>App: Status::OK，提交 state=(1, 0, 1, seek_offset=0)，清空缓存
+
+  Note over App,FS: 阶段 ③ GetChunk：读 adjacency chunk 并按 seek_offset_ 切片
+  App->>R: GetChunk()
+  R->>U: GetEdgeNum(vertex_chunk_index=1)
+  U->>FS: ReadFileToValue(edge_count1)
+  FS-->>U: 644
+  R->>FS: ReadFileToTable(adj_list/part1/chunk0, csv)
+  FS-->>R: arrow::Table（644 行，缓存）
+  R-->>App: Slice(0) → 前 2 行 (100,297)、(100,507) 为顶点 100 的出边
+    </pre>
+  </div>
+
+  <h3>2. 细节 ①：Make（构造 reader，读 vertex_count）</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant R as AdjListArrowChunkReader
+  participant U as util (reader_util)
+  participant I as EdgeInfo
+  participant FS as FileSystem
+  participant M as 元数据文件
+
+  App->>R: Make(graph_info, "person", "knows", "person", ordered_by_source)
+  R->>FS: FileSystemFromUriOrPath("${GAR_TEST_DATA}/ldbc_sample/csv/")
+  R->>U: GetVertexChunkNum(prefix, edge_info, ordered_by_source)
+  U->>I: GetVerticesNumFilePath(ordered_by_source)
+  I-->>U: BASE/vertex_count
+  U->>FS: ReadFileToValue(vertex_count)
+  FS->>M: 读 8 字节二进制 int64
+  M-->>FS: 903
+  FS-->>U: 903
+  U-->>R: ceil(903/100)=10，即 vertex_chunk_num_=10，chunk_num_=-1 懒加载
+  R-->>App: reader 初始 state=(vchunk=0, chunk=0, chunk_num=-1, seek_offset=0, cache=null)
+
+  Note over App,M: chunk_num_=-1 表示尚未读取任何 edge_count；避免创建 reader 时做多余 I/O<br/>后续 seek_src 或 seek 会按需加载当前顶点块的 edge chunk 数
+    </pre>
+  </div>
+
+  <h3>3. 细节 ②：seek_src(100)（解析位置并提交状态）</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant R as AdjListArrowChunkReader
+  participant U as util (reader_util)
+  participant I as EdgeInfo
+  participant FS as FileSystem
+  participant M as 元数据文件
+
+  Note over R,M: 入口 state=(vchunk=0, chunk=0, chunk_num=-1, seek_offset=0)<br/>ResolveVertexSeek 只计算候选 EdgeChunkPosition，全部校验通过后才提交
+
+  App->>R: seek_src(100)
+  R->>U: ResolveVertexSeek(..., id=100, seek_src=true, vertex_chunk_num=10, current=(0,0,-1))
+  U->>I: 校验 ordered_by_source 支持 seek_src，取 GetSrcChunkSize=100，GetChunkSize=1024
+  I-->>U: 100, 1024
+  U->>U: new_vertex_chunk_index = 100 / 100 = 1（0 ≤ 1 < 10 通过）
+  opt chunk_num_ 未初始化（当前 -1）
+    U->>U: GetEdgeChunkNum(prefix, edge_info, ordered_by_source, 1)
+    U->>I: GetEdgesNumFilePath(1, ordered_by_source)
+    I-->>U: BASE/edge_count1
+    U->>FS: ReadFileToValue(edge_count1)
+    FS->>M: 读 8 字节二进制 int64
+    M-->>FS: 644
+    FS-->>U: 644
+    U->>U: chunk_num = ceil(644/1024) = 1（part1 顶点块内的 edge chunk 数）
+  end
+  U->>U: GetAdjListOffsetOfVertex(..., id=100)
+  U->>I: GetAdjListOffsetFilePath(1, ordered_by_source)
+  I-->>U: BASE/offset/chunk1
+  U->>FS: ReadFileToTable(offset/chunk1, csv)
+  FS->>M: 读 CSV 单列 _graphArOffset（101 行，100 个顶点的出边前缀和）
+  M-->>FS: 行0=0，行1=2，行2=12，行3=12，...
+  FS-->>U: arrow::Table
+  U->>U: ReadOffsetArray(row=100 % 100=0, count=2)，取相邻两行 → (begin=0, end=2)，边偏移区间 [0, 2)，出边数 = 2 - 0 = 2
+  Note over U,M: offset 是前缀和：顶点 i 的边偏移为左闭右开 [offset[i], offset[i+1])<br/>相邻顶点区间首尾相接不重叠，故度数直接为 end - begin
+  U->>U: seek_src 只取 begin 作为 edge_offset=0，校验 0 / 1024 = 0 < chunk_num=1
+  U-->>R: EdgeChunkPosition{vchunk=1, chunk=0, chunk_num=1, edge_offset=0}
+  R->>U: CommitEdgeChunkPosition(vchunk, chunk, chunk_num, next, seek_offset)
+  R->>R: chunk_table_.reset()，提交 state=(1, 0, 1, seek_offset=0)
+
+  Note over App,M: 失败原子性：若 id 越界或 edge_offset 越界，直接返回错误，reader 成员保持不变
+    </pre>
+  </div>
+
+  <h3>4. 细节 ③：GetChunk（读 adjacency chunk 并切片）</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant R as AdjListArrowChunkReader
+  participant U as util (reader_util)
+  participant I as EdgeInfo
+  participant FS as FileSystem
+  participant M as 数据文件
+
+  Note over R,M: 入口 state=(vchunk=1, chunk=0, chunk_num=1, seek_offset=0)，chunk_table_=null
+
+  App->>R: GetChunk()
+  R->>U: GetEdgeNum(prefix, edge_info, ordered_by_source, vertex_chunk_index=1)
+  U->>FS: ReadFileToValue(edge_count1)
+  FS->>M: 读 8 字节二进制 int64
+  M-->>FS: 644
+  FS-->>U: 644
+  U-->>R: 644（非 0，继续）
+  R->>I: GetAdjListFilePath(1, 0, ordered_by_source)
+  I-->>R: BASE/adj_list/part1/chunk0
+  R->>FS: ReadFileToTable(adj_list/part1/chunk0, csv)
+  FS->>M: 读 CSV 两列 _graphArSrcIndex, _graphArDstIndex（644 行）
+  M-->>FS: (100,297), (100,507), (101,147), (101,247), ...
+  FS-->>R: arrow::Table
+  R->>R: 缓存为 chunk_table_，row_offset = seek_offset(0) - 0 × 1024 = 0
+  R-->>App: Slice(0) → 644 行，前 2 行即顶点 100 的出边 (100,297) 与 (100,507)
+
+  Note over App,M: chunk_table_ 已缓存时跳过读文件；若 edge_num==0 直接返回 nullptr<br/>变体：AdjListPropertyArrowChunkReader 额外调用 CheckFilterOptions / CastTableWithSchema<br/>AdjListOffsetArrowChunkReader::GetChunk 返回合并并转 int64 的 arrow::Array
+    </pre>
+  </div>
+
+  <h3>5. 补充 · AdjListOffsetArrowChunkReader：Make → seek(100) → GetChunk</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant OR as AdjListOffsetArrowChunkReader
+  participant U as util (reader_util)
+  participant I as EdgeInfo
+  participant FS as FileSystem
+  participant M as 元数据文件
+
+  Note over App,M: 仅 ordered_by_source / ordered_by_dest 可用；BASE 与本节配置相同
+
+  App->>OR: Make(edge_info, ordered_by_source, prefix)
+  OR->>U: GetVertexChunkNum(prefix, edge_info, ordered_by_source)
+  U->>FS: ReadFileToValue(vertex_count)
+  FS->>M: 读 8 字节二进制 int64
+  M-->>FS: 903
+  FS-->>U: 903
+  U-->>OR: vertex_chunk_num_=10，vertex_chunk_size_=100
+  OR-->>App: reader（chunk_index_=0, seek_id_=0, chunk_table_=null）
+
+  App->>OR: seek(100)
+  OR->>OR: chunk_index = 100 / 100 = 1（0 ≤ 1 < 10 通过）
+  OR->>OR: chunk_table_.reset()，chunk_index_=1，seek_id_=100
+  OR-->>App: Status::OK
+
+  App->>OR: GetChunk()
+  OR->>I: GetAdjListOffsetFilePath(1, ordered_by_source)
+  I-->>OR: BASE/offset/chunk1
+  OR->>FS: ReadFileToTable(offset/chunk1, csv)
+  FS->>M: 读 CSV 单列 _graphArOffset（101 行）
+  M-->>FS: 0, 2, 12, 12, 15, ...
+  FS-->>OR: arrow::Table
+  OR->>OR: 校验 int64/int32，CombineChunks，int32 时 Cast 到 int64，缓存 chunk_table_
+  OR->>OR: row_offset = seek_id_(100) - 1 × 100 = 0
+  OR-->>App: 首列合并后的 Int64Array（101 个偏移：0, 2, 12, ...）
+
+  Note over App,M: 附加接口：GetDegree / GetDegrees 走 util::GetVertexDegrees<br/>next_chunk 按 vertex_chunk_num_ 推进，失败时不改变状态
+    </pre>
+  </div>
+
+  <h3>6. 补充 · AdjListPropertyArrowChunkReader：Make → seek_src(100) → GetChunk</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant PR as AdjListPropertyArrowChunkReader
+  participant U as util (reader_util)
+  participant I as EdgeInfo
+  participant FS as FileSystem
+  participant M as 数据文件
+
+  Note over App,M: property group = creationDate（CSV），其余配置同本节
+
+  App->>PR: Make(edge_info, creationDate 属性组, ordered_by_source, prefix)
+  PR->>U: GetVertexChunkNum(prefix, edge_info, ordered_by_source)
+  U->>FS: ReadFileToValue(vertex_count)
+  FS-->>U: 903
+  U-->>PR: vertex_chunk_num_=10，chunk_num_=-1 懒加载
+  PR-->>App: reader（vchunk=0, chunk=0, seek_offset=0, cache=null）
+
+  App->>PR: seek_src(100)
+  PR->>U: ResolveVertexSeek(..., id=100, seek_src=true, ...)
+  U->>FS: ReadFileToValue(edge_count1) 与 ReadFileToTable(offset/chunk1)
+  FS-->>U: 644 / 0, 2, 12, ...
+  U-->>PR: EdgeChunkPosition{vchunk=1, chunk=0, chunk_num=1, edge_offset=0}
+  PR->>U: CommitEdgeChunkPosition(...)
+  PR->>PR: chunk_table_.reset()，提交 state=(1, 0, 1, seek_offset=0)
+
+  App->>PR: GetChunk()
+  PR->>U: CheckFilterOptions / GetEdgeNum(vertex_chunk_index=1)
+  U->>FS: ReadFileToValue(edge_count1)
+  FS-->>U: 644
+  PR->>I: GetPropertyFilePath(creationDate, ordered_by_source, 1, 0)
+  I-->>PR: BASE/creationDate/part1/chunk0
+  PR->>FS: ReadFileToTable(creationDate/part1/chunk0, csv, filter_options_)
+  FS->>M: 读 CSV 单列 creationDate（644 行）
+  M-->>FS: 2011-02-14..., 2012-01-27..., ...
+  FS-->>PR: arrow::Table
+  PR->>PR: 无 filter 时 CastTableWithSchema 到属性组 schema，缓存 chunk_table_
+  PR->>PR: row_offset = 0 - 0 × 1024 = 0
+  PR-->>App: Slice(0) → 644 行属性表，前 2 行对应顶点 100 的两条出边
+
+  Note over App,M: 附加：Filter / Select 下推并清空缓存<br/>seek_src / seek / next_chunk 与 AdjList 读取器共用 Resolve* 与失败原子性
+    </pre>
+  </div>
+
+  <h2>三、高阶调用：EdgesCollection → EdgeIter（金字塔展开）</h2>
+  <p class="subtitle">调用来自 <code>cpp/examples/high_level_reader_example.cc:106</code> 的 <code>edges-&gt;find_src(100, begin)</code>（数据集 <code>ldbc_sample/parquet</code>）；按「边迭代器架构图 → 粗粒度总览 → 三个阶段细节」展开，与中阶结构一致。</p>
+
+  <h3>1. 架构图：EdgeIter 的组成与下层依赖</h3>
+  <div class="chart">
+    <pre class="mermaid">
+flowchart TB
+  subgraph HARCH["GraphAr 高阶边迭代器架构"]
+  direction TB
+  subgraph COLL["EdgesCollection（集合层）"]
+    direction TB
+    CBOX["按 adj_list_type 选择集合子类，提供 begin / end 与 find_src<br/><span style='font-size:11px;color:#cbd5e1'>EdgesCollection::Make · OBSEdgeCollection · find_src / find_dst</span>"]
+  end
+
+  subgraph ITER["EdgeIter（迭代器层）"]
+    direction TB
+    IBOX["当前游标状态<br/><span style='font-size:11px;color:#99f6e4'>cur_offset_ · global_chunk_index · vertex_chunk_index_ · refresh()</span>"]
+    IMETHOD["取值与推进<br/><span style='font-size:11px;color:#99f6e4'>operator* · source / destination · property · operator++ · next_src / next_dst</span>"]
+    IBOX ~~~ IMETHOD
+  end
+
+  subgraph READERS["EdgeIter 持有的 Arrow reader"]
+    direction LR
+    HR1["AdjList 读取器<br/>取边表切片<br/><span style='font-size:11px;color:#64748b'>AdjListArrowChunkReader · GetChunk</span>"]
+    HR2["Offset 读取器<br/>有序邻接表才有<br/><span style='font-size:11px;color:#64748b'>AdjListOffsetArrowChunkReader · GetChunk</span>"]
+    HR3["Property 读取器<br/>每个属性组一个<br/><span style='font-size:11px;color:#64748b'>AdjListPropertyArrowChunkReader · GetChunk</span>"]
+    HR1 ~~~ HR2 ~~~ HR3
+  end
+
+  subgraph BASE["下层依赖（详见中阶架构图）"]
+    direction LR
+    HB1["Util 位置解析"]
+    HB2["FileSystem"]
+    HB3["元数据 / 数据文件"]
+    HB1 ~~~ HB2 ~~~ HB3
+  end
+
+  COLL --> ITER --> READERS --> BASE
+  end
+
+  classDef collBox fill:#334155,stroke:#334155,color:#fff;
+  classDef iterBox fill:#0f766e,stroke:#0f766e,color:#fff;
+  classDef hiReader fill:#f0fdfa,stroke:#0d9488,stroke-width:2px,color:#115e59;
+  classDef hiBase fill:#eef2ff,stroke:#6366f1,color:#3730a3;
+  class CBOX collBox;
+  class IBOX,IMETHOD iterBox;
+  class HR1,HR2,HR3 hiReader;
+  class HB1,HB2,HB3 hiBase;
+  style HARCH fill:#fff,stroke:#334155,stroke-width:2px,color:#0f172a
+  style COLL fill:#f8fafc,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style ITER fill:#f0fdfa,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style READERS fill:#f5fbfa,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  style BASE fill:#f7f8ff,stroke:#cbd5e1,stroke-width:1px,color:#0f766e
+  linkStyle default stroke:#94a3b8,stroke-width:1.5px,color:#475569
+    </pre>
+  </div>
+
+  <h3>2. 粗粒度：Make → find_src → EdgeIter 迭代与取值</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant C as OBSEdgeCollection
+  participant It as EdgeIter
+  participant OR as AdjListOffsetArrowChunkReader
+  participant AR as AdjListArrowChunkReader
+  participant PR as AdjListPropertyArrowChunkReader
+  participant U as util (reader_util)
+  participant FS as FileSystem / 文件
+
+  Note over App,FS: 先看清四阶段各自的职责，细节见下方 3/4/5
+
+  Note over App,FS: 阶段 ① 构造集合
+  App->>C: EdgesCollection::Make(graph_info, src, edge, dst, ordered_by_source)
+  C-->>App: 按 adj_list_type 得到的 OBSEdgeCollection
+
+  Note over App,FS: 阶段 ② 定位起点 find_src(100, begin)
+  App->>C: find_src(100, begin)
+  C->>U: GetAdjListOffsetOfVertex(...)
+  U->>FS: 读 offset/chunk1
+  FS-->>U: arrow::Table
+  U-->>C: (begin_offset, end_offset)
+  C->>It: locate_ordered_range(...) 并构造 EdgeIter
+  C-->>App: 指向顶点 100 首条边的迭代器
+
+  Note over App,FS: 阶段 ③ 同步三类 reader 状态
+  It->>It: refresh()
+  It->>AR: seek_chunk_index 与 seek(cur_offset_)
+  It->>PR: seek_chunk_index（每个 property group）
+  It->>AR: GetRowNumOfChunk()
+  AR-->>It: num_row_of_chunk_
+  Note over It,OR: EdgeIter 构造时另创建有序用的 AdjListOffsetArrowChunkReader
+
+  Note over App,FS: 阶段 ④ 取值与推进
+  App->>It: *iter / source() / destination() / property(name) / ++iter
+  It->>AR: seek(cur_offset_) + GetChunk()
+  It->>PR: seek(cur_offset_) + GetChunk()
+  AR->>FS: ReadFileToTable(adjacency chunk)
+  PR->>FS: ReadFileToTable(property chunk)
+  It-->>App: Edge / 属性值 / 下一条边
+    </pre>
+  </div>
+
+  <h3>3. 细节 ①：EdgesCollection::Make 与 find_src（定位起始边）</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant C as OBSEdgeCollection
+  participant It as EdgeIter
+  participant OR as AdjListOffsetArrowChunkReader
+  participant U as util (reader_util)
+  participant FS as FileSystem
+
+  App->>C: EdgesCollection::Make(graph_info, "person", "knows", "person", ordered_by_source)
+  C->>C: 按 adj_list_type 选择 OBSEdgeCollection
+  C-->>App: 边集合
+  App->>C: begin()
+  C->>It: 构造 EdgeIter（顶点块 0，chunk 0）
+  C-->>App: begin 迭代器
+
+  alt 有序快捷路径 find_src(100, begin)
+    App->>C: find_src(100, begin)
+    C->>U: GetAdjListOffsetOfVertex(edge_info, prefix, adj_list_type, 100)
+    U->>FS: ReadFileToTable(offset/chunk1, parquet)
+    FS-->>U: arrow::Table
+    U->>U: ReadOffsetArray(row=0, count=2)，校验类型并 CombineChunks
+    U-->>C: (begin_offset, end_offset)
+    C->>It: locate_ordered_range(...) 定位 global_chunk_index 与 offset
+    C-->>App: 指向顶点 100 首条边的 EdgeIter
+  else 迭代器路径 next_src(id) / first_src(from, id)
+    App->>It: next_src(id)
+    It->>It: operator++() 并调用 first_src(id)
+    It->>It: seek_ordered_offset_of_vertex(id, from, &position)
+    It->>OR: seek(id) + GetChunk()
+    OR->>U: ResolveVertexSeek / GetAdjListOffsetOfVertex
+    U->>FS: ReadFileToValue(edge_num) / ReadFileToTable(offset 文件)
+    FS-->>U: 元数据 / offset 列
+    U-->>OR: EdgeChunkPosition
+    OR->>U: CommitEdgeChunkPosition(...)
+    OR-->>It: Int64Array (begin_offset, end_offset)
+    It->>It: locate_ordered_range(...)
+  end
+
+  Note over App,FS: 有序邻接表用 offset 直接跳到顶点的边区间，其他类型走线性扫描
+    </pre>
+  </div>
+
+  <h3>4. 细节 ②：EdgeIter 构造与 refresh（同步三类 reader）</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant It as EdgeIter
+  participant OR as AdjListOffsetArrowChunkReader
+  participant AR as AdjListArrowChunkReader
+  participant PR as AdjListPropertyArrowChunkReader
+  participant U as util (reader_util)
+  participant FS as FileSystem
+
+  Note over It,FS: 构造：为边表、每个 property group 及有序邻接表分别创建 Arrow reader
+
+  App->>It: find_src 返回 / next_src 返回
+  It->>AR: AdjListArrowChunkReader::Make(edge_info, adj_list_type, prefix)
+  AR->>U: GetVertexChunkNum(...)
+  U->>FS: ReadFileToValue(vertex_count)
+  FS-->>U: vertex_num
+  U-->>AR: vertex_chunk_num_
+  It->>PR: AdjListPropertyArrowChunkReader::Make(...)（每个 property group）
+  opt 有序邻接表 ordered_by_source / ordered_by_dest
+    It->>OR: AdjListOffsetArrowChunkReader::Make(...)
+  end
+  It->>AR: seek_chunk_index(vertex_chunk_index_)
+  It->>PR: seek_chunk_index(vertex_chunk_index_)
+
+  It->>It: refresh()
+  It->>AR: seek(cur_offset_)
+  It->>AR: GetRowNumOfChunk()
+  AR->>FS: ReadFileToTable(adjacency chunk)（未缓存时）
+  FS-->>AR: arrow::Table
+  AR-->>It: num_row_of_chunk_
+
+  Note over It,FS: refresh 把 cur_offset_ 同步到 adj-list reader，跨 chunk 时重新定位并失效缓存
+    </pre>
+  </div>
+
+  <h3>5. 细节 ③：取值与 ++iter（含 next_src）</h3>
+  <div class="chart">
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as 应用
+  participant It as EdgeIter
+  participant AR as AdjListArrowChunkReader
+  participant PR as AdjListPropertyArrowChunkReader
+  participant FS as FileSystem
+
+  Note over It,FS: 入口：cur_offset_ 已指向当前边，chunk_table_ 可能已缓存
+
+  App->>It: *iter / source() / destination()
+  It->>AR: seek(cur_offset_) + GetChunk()
+  AR->>FS: ReadFileToTable(adj_list/partX/chunkY)（缓存未命中时）
+  FS-->>AR: arrow::Table
+  AR->>AR: Slice(seek_offset_ - chunk_index_ × chunk_size)
+  AR-->>It: 切片后的表
+  It-->>App: Edge(source, destination, adj_list_reader_)
+
+  App->>It: iter.property("creationDate")
+  It->>PR: seek(cur_offset_) + GetChunk()
+  PR->>FS: ReadFileToTable(property chunk)
+  FS-->>PR: arrow::Table
+  PR->>PR: CheckFilterOptions / CastTableWithSchema（如有 Filter / Select）
+  PR-->>It: 属性列切片
+  It-->>App: property 值
+
+  App->>It: ++iter / next_src() / next_dst()
+  It->>It: operator++() 增加 cur_offset_
+  opt 跨 chunk
+    It->>It: refresh() 重新定位 reader
+    It->>AR: seek(cur_offset_)
+  end
+
+  Note over It,FS: 失败路径：seek / next_chunk 只计算候选 EdgeChunkPosition，全部校验通过后才 CommitEdgeChunkPosition 并失效缓存
+    </pre>
+  </div>
+
+  <h2>四、中阶与高阶接口差异对比</h2>
+  <p class="subtitle">中阶是「游标 + chunk」的状态机，高阶是「集合 + 迭代器」的图语义；高阶的 <code>EdgeIter</code> 内部正是用中阶的三类 Arrow reader 实现的。</p>
+  <table class="compare">
+    <thead>
+      <tr><th>对比维度</th><th>中阶接口（Chunk Reader）</th><th>高阶接口（Collection / Iter）</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>代表类型</td>
+        <td><code>AdjListArrowChunkReader</code>、<code>AdjListOffsetArrowChunkReader</code>、<code>AdjListPropertyArrowChunkReader</code>、<code>VertexPropertyArrowChunkReader</code>；平行层 <code>AdjList*ChunkInfoReader</code> 只返回路径</td>
+        <td><code>EdgesCollection</code> 子类（<code>OBSEdgeCollection</code> 等）、<code>EdgeIter</code>、<code>Edge</code>；以及 <code>VerticesCollection</code> / <code>VertexIter</code> / <code>Vertex</code></td>
+      </tr>
+      <tr>
+        <td>构造入口</td>
+        <td><code>Make(edge_info, adj_list_type, prefix)</code> 或 <code>Make(graph_info, src, edge, dst, adj_list_type)</code>，需显式给出 <code>AdjListType</code> 与 prefix</td>
+        <td><code>EdgesCollection::Make(graph_info, src, edge, dst, adj_list_type, vertex_chunk_begin, vertex_chunk_end)</code>，内部按 <code>adj_list_type</code> 选子类并初始化 chunk 范围</td>
+      </tr>
+      <tr>
+        <td>使用范式</td>
+        <td>游标状态机：调用方自己驱动 <code>seek → GetChunk → next_chunk</code>，逐 chunk 处理</td>
+        <td>集合 / 迭代器语义：<code>begin() / end()</code>、<code>++it</code>、<code>*it</code>，按「一条边」逐个处理</td>
+      </tr>
+      <tr>
+        <td>定位接口</td>
+        <td><code>seek(id)</code>（顶点或边偏移）、<code>seek_src(id)</code> / <code>seek_dst(id)</code>、<code>seek_chunk_index(vchunk, chunk)</code></td>
+        <td><code>find_src(id, from)</code> / <code>find_dst(id, from)</code>、<code>next_src()</code> / <code>next_dst()</code>；有序时内部走 <code>locate_ordered_range</code>、<code>seek_ordered_offset_of_vertex</code></td>
+      </tr>
+      <tr>
+        <td>推进接口</td>
+        <td><code>next_chunk()</code>，跨 chunk / 顶点块的边界由调用方感知</td>
+        <td><code>operator++()</code>，内部自动跨 chunk、调用 <code>refresh()</code> 并同步 adj-list / offset / property 三类 reader</td>
+      </tr>
+      <tr>
+        <td>返回内容</td>
+        <td><code>Result&lt;shared_ptr&lt;arrow::Table&gt;&gt;</code>（chunk 或 Slice 切片）、<code>arrow::Array</code>（offset）、<code>GetRowNumOfChunk</code> / <code>GetDegree</code> 返回标量；Chunk-Info 层返回 <code>Result&lt;string&gt;</code> 路径</td>
+        <td><code>Edge</code> / <code>Vertex</code> 对象、<code>source()</code> / <code>destination()</code> 返回顶点 id、<code>property&lt;T&gt;(name)</code> 返回单值、<code>size()</code> 返回边数</td>
+      </tr>
+      <tr>
+        <td>状态与缓存</td>
+        <td>游标成员 <code>vertex_chunk_index_ / chunk_index_ / chunk_num_ / seek_offset_</code> 与 <code>chunk_table_</code> 缓存对调用方可见；失败的 <code>seek</code> / <code>next_chunk</code> 不改动状态</td>
+        <td><code>EdgeIter</code> 内部维护 <code>cur_offset_ / global_chunk_index / vertex_chunk_index_</code> 与各 reader 缓存，调用方无需感知 chunk 边界</td>
+      </tr>
+      <tr>
+        <td>过滤 / 属性</td>
+        <td><code>Filter()</code> / <code>Select()</code> 下推到 chunk 读取；属性由 <code>AdjListPropertyArrowChunkReader::GetChunk()</code> 单独取列</td>
+        <td><code>EdgeIter::property&lt;T&gt;(name)</code> 遍历 property readers 取单值；<code>VerticesCollection</code> 支持 label 过滤与 <code>IndexConverter</code> 换算</td>
+      </tr>
+      <tr>
+        <td>底层依赖</td>
+        <td>直接调用 <code>util::Resolve*</code> / <code>Get*ChunkNum</code>、<code>EdgeInfo</code> 拼路径、<code>FileSystem::ReadFileTo*</code>；Arrow 与 Chunk-Info 层共用位置解析</td>
+        <td>不直接读文件系统，通过 <code>EdgeIter</code> 持有的 Arrow reader 间接读取；额外依赖 <code>util::IndexConverter</code> 做全局 chunk 索引换算</td>
+      </tr>
+      <tr>
+        <td>适用场景</td>
+        <td>批量 / 列式处理、自定义 I/O 与缓存策略、需要表级算子或只取路径</td>
+        <td>按顶点或边遍历、图算法与业务应用，屏蔽 chunk 细节</td>
+      </tr>
+      <tr>
+        <td>典型调用</td>
+        <td><code>reader-&gt;seek_src(100)</code> → <code>reader-&gt;GetChunk()</code> → <code>reader-&gt;next_chunk()</code></td>
+        <td><code>edges-&gt;find_src(100, begin)</code> → <code>it.source()</code> / <code>it.property&lt;string&gt;("creationDate")</code> → <code>++it</code></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" integrity="sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2" crossorigin="anonymous"></script>
+  <script>
+    mermaid.initialize({ startOnLoad: false, securityLevel: 'loose', flowchart: { htmlLabels: true, wrappingWidth: 900, nodeSpacing: 20, rankSpacing: 30, subGraphTitleMargin: { top: 18, bottom: 10 } }, sequence: { showSequenceNumbers: false, useMaxWidth: true, diagramMarginX: 16, diagramMarginY: 12, actorMargin: 48, messageMargin: 36 } });
+    (async () => {
+      const nodes = document.querySelectorAll('.mermaid');
+      for (let i = 0; i < nodes.length; ++i) {
+        const src = nodes[i].innerHTML.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+        const { svg } = await mermaid.render('edge-seq-' + i, src);
+        nodes[i].innerHTML = svg;
+      }
+    })();
+  </script>
+</body>
+</html>
